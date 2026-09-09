@@ -1,0 +1,2 @@
+# Add this ONE line to the existing configuration.yaml:
+bed_homekit: !include integrations/bed_homekit.yaml

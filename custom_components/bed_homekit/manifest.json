@@ -1,0 +1,19 @@
+{
+  "domain": "bed_homekit",
+  "name": "Bed HomeKit",
+  "version": "0.2.3",
+  "codeowners": [
+    "@VladLikov"
+  ],
+  "documentation": "https://github.com/VladLikov/bed_homekit",
+  "iot_class": "local_push",
+  "integration_type": "hub",
+  "after_dependencies": [
+    "cover",
+    "button"
+  ],
+  "requirements": [
+    "HAP-python==5.0.0"
+  ],
+  "issue_tracker": "https://github.com/VladLikov/bed_homekit/issues"
+}

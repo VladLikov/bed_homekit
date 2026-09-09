@@ -1,0 +1,10 @@
+# /config/integrations/bed_homekit.yaml
+# Host IP from your HA browser address. Change if the NAS address changes.
+name: Кровать
+address: 192.0.2.10
+port: 21066
+head_entity_id: cover.bed_back
+legs_entity_id: cover.bed_legs
+flat_entity_id: button.bed_flat
+zero_gravity_entity_id: button.bed_zero_gravity
+toggle_light_entity_id: button.bed_toggle_light
