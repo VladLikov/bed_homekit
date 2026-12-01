@@ -18,6 +18,24 @@ For a new installation, see `examples/configuration-snippet.yaml` and
 and select your existing cover/button entities. The local HA notification
 provides the pairing code.
 
+## Positions and command feedback (0.2.4)
+
+Apple Home can send head and leg targets together in a scene. The bridge
+forwards the latest pending target for each section to Adjustable Bed.
+Hold Position, Flat, and Zero Gravity supersede pending targets for both sections.
+
+Current Position follows measurements from Home Assistant. During a feedback
+gap the accessory signals Status Fault and keeps the last measured percentage.
+Before the first measurement, individual position reads report a communication
+error. An online cover can still accept an explicit target. While a target is
+pending, Target Position shows the request. After a failure or cancellation it
+returns to the measured percentage, or reports missing feedback when no
+measurement is available. A failed command keeps its fault until a subsequent
+position command succeeds. If Hold Position, Flat, or Zero Gravity fails, both
+sections show a fault. A subsequent confirmed position clears the fault for its
+own section. Lighting actions leave both sections' positions and faults intact.
+HomeKit accepts writes before physical completion.
+
 ## Version 0.2.3
 
 Names written by Apple Home to ConfiguredName are saved in HA storage and

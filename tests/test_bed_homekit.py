@@ -29,7 +29,7 @@ def config():
 
 
 @pytest.fixture
-async def bed(hass, config, tmp_path):
+async def bed(hass, config, tmp_path, request):
     driver = await hass.async_add_executor_job(
         lambda: AccessoryDriver(
             address="127.0.0.1",
@@ -39,9 +39,12 @@ async def bed(hass, config, tmp_path):
     )
     accessory = BedAccessory(driver, hass, config)
     driver.accessory = accessory
+    initial_position = getattr(request, "param", 25)
     for axis in ("head", "legs"):
         hass.states.async_set(
-            config[f"{axis}_entity_id"], "open", {"current_position": 25, "supported_features": 15}
+            config[f"{axis}_entity_id"],
+            "unknown" if initial_position is None else "open",
+            {"current_position": initial_position, "supported_features": 15},
         )
     for action in ("flat", "zero_gravity", "toggle_light"):
         hass.states.async_set(config[f"{action}_entity_id"], "unknown")
@@ -98,7 +101,8 @@ async def test_independent_absolute_targets(hass, bed, axis):
     assert calls == [{"entity_id": f"cover.test_{axis}", "position": 50}]
 
 
-async def test_stop_invalidates_target_queued_before_dispatch(hass, bed):
+@pytest.mark.parametrize("interrupt", ["stop", "flat", "zero_gravity"])
+async def test_interrupt_invalidates_both_targets_queued_before_dispatch(hass, bed, interrupt):
     calls = []
 
     async def handler(call):
@@ -106,10 +110,154 @@ async def test_stop_invalidates_target_queued_before_dispatch(hass, bed):
 
     hass.services.async_register("cover", "set_cover_position", handler)
     hass.services.async_register("cover", "stop_cover", handler)
+    hass.services.async_register("button", "press", handler)
     bed._queue_target("head", 50)
-    bed._queue_stop("head")
+    bed._queue_target("legs", 30)
+    if interrupt == "stop":
+        bed._queue_stop("head")
+    else:
+        bed._queue_action(interrupt)
     await hass.async_block_till_done()
-    assert calls == ["stop_cover"]
+    assert calls == ["stop_cover" if interrupt == "stop" else "press"]
+    assert not bed._pending_targets
+
+
+@pytest.mark.parametrize("action", ["hold", "flat", "zero_gravity", "toggle_light"])
+async def test_failed_action_keeps_measured_positions_and_faults_affected_sections(
+    hass, bed, action
+):
+    states = {
+        "current_position": 25,
+        "supported_features": 15,
+        "position_command_requested_at": "2026-09-09T12:00:00+00:00",
+        "position_command_status": "reached",
+    }
+    for axis in ("head", "legs"):
+        hass.states.async_set(f"cover.test_{axis}", "open", states)
+    await hass.async_block_till_done()
+
+    calls = []
+
+    async def fail(call):
+        calls.append(call.service)
+        raise TimeoutError("Simulated stop or button failure")
+
+    if action == "hold":
+        hass.services.async_register("cover", "stop_cover", fail)
+        button = bed.positions["head"]["hold"]
+    else:
+        hass.services.async_register("button", "press", fail)
+        button = bed.actions[action]
+    iid = bed.iid_manager.get_iid(button)
+    assert (
+        bed.driver.set_characteristics(
+            {"characteristics": [{"aid": 1, "iid": iid, "value": True}]}, ("127.0.0.1", 1)
+        )
+        is None
+    )
+    await hass.async_block_till_done()
+    assert calls == ["stop_cover" if action == "hold" else "press"]
+    expected_fault = int(action != "toggle_light")
+    for chars in bed.positions.values():
+        assert [chars[k].get_value() for k in ("current", "target", "fault")] == [
+            25,
+            25,
+            expected_fault,
+        ]
+
+    # Another measurement for the same old successful request proves no recovery.
+    hass.states.async_set("cover.test_legs", "open", {**states, "current_position": 30})
+    await hass.async_block_till_done()
+    assert bed.positions["legs"]["fault"].get_value() == expected_fault
+    hass.states.async_set(
+        "cover.test_legs",
+        "open",
+        {
+            **states,
+            "current_position": 40,
+            "position_command_requested_at": "2026-09-09T12:01:00+00:00",
+        },
+    )
+    await hass.async_block_till_done()
+    assert [bed.positions["legs"][k].get_value() for k in ("current", "target", "fault")] == [
+        40,
+        40,
+        0,
+    ]
+    assert bed.positions["head"]["fault"].get_value() == expected_fault
+
+
+@pytest.mark.parametrize("source", ["homekit", "ha"])
+async def test_late_bed_action_failure_preserves_newer_section_success(hass, bed, source):
+    started, fail_now, updated = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def fail(call):
+        started.set()
+        await fail_now.wait()
+        raise TimeoutError("Simulated late preset failure")
+
+    async def set_position(call):
+        attrs = {"current_position": 70, "supported_features": 15}
+        if source == "ha":
+            attrs.update(
+                {
+                    "position_command_requested_at": "2026-09-09T12:01:00+00:00",
+                    "position_command_status": "reached",
+                }
+            )
+        hass.states.async_set("cover.test_head", "open", attrs)
+        updated.set()
+
+    hass.services.async_register("button", "press", fail)
+    hass.services.async_register("cover", "set_cover_position", set_position)
+    bed.actions["zero_gravity"].client_update_value(True)
+    try:
+        await asyncio.wait_for(started.wait(), 1)
+        if source == "homekit":
+            bed.positions["head"]["target"].client_update_value(70)
+            await asyncio.wait_for(updated.wait(), 1)
+        else:
+            await hass.services.async_call(
+                "cover",
+                "set_cover_position",
+                {"entity_id": "cover.test_head", "position": 70},
+                blocking=True,
+            )
+    finally:
+        fail_now.set()
+        await hass.async_block_till_done()
+    for axis, expected in (("head", [70, 70, 0]), ("legs", [25, 25, 1])):
+        assert [
+            bed.positions[axis][k].get_value() for k in ("current", "target", "fault")
+        ] == expected
+
+
+async def test_external_failed_stop_requires_a_newer_confirmed_position(hass, bed):
+    head = bed.positions["head"]
+    action = {
+        "bed_action": "stop",
+        "bed_action_status": "failed",
+        "bed_action_requested_at": "2026-09-09T12:01:00+00:00",
+    }
+    for status, minute, expect_fault in [
+        ("reached", "00", 1),  # Old target predates STOP.
+        ("pending", "02", 1),
+        ("reached", "02", 0),
+        ("pending", "03", 0),  # Failed STOP is still reported, already superseded by recovery.
+    ]:
+        hass.states.async_set(
+            "cover.test_head",
+            "open",
+            {
+                **action,
+                "current_position": 60,
+                "position_command_status": status,
+                "position_command_requested_at": f"2026-09-09T12:{minute}:00+00:00",
+            },
+        )
+        await hass.async_block_till_done()
+        assert head["fault"].get_value() == expect_fault
+        assert head["current"].get_value() == 60
 
 
 async def test_stop_dispatches_while_position_service_is_busy(hass, bed):
@@ -133,17 +281,58 @@ async def test_stop_dispatches_while_position_service_is_busy(hass, bed):
     assert not bed._pending_targets
 
 
-async def test_new_axis_target_supersedes_queued_old_target(hass, bed):
+async def test_superseded_failure_does_not_clear_new_target_or_fault(hass, bed):
+    start = {value: asyncio.Event() for value in (45, 80)}
+    finish = {value: asyncio.Event() for value in (45, 80)}
+
+    async def move(call):
+        value = call.data["position"]
+        start[value].set()
+        await finish[value].wait()
+        if value == 45:
+            raise TimeoutError("Superseded command failed")
+        hass.states.async_set(
+            "cover.test_legs", "open", {"current_position": 80, "supported_features": 15}
+        )
+
+    hass.services.async_register("cover", "set_cover_position", move)
+    target = bed.positions["legs"]["target"]
+    try:
+        target.client_update_value(45)
+        await asyncio.wait_for(start[45].wait(), 1)
+        (first_task,) = bed._tasks
+        target.client_update_value(80)
+        await asyncio.wait_for(start[80].wait(), 1)
+        finish[45].set()
+        await asyncio.wait_for(asyncio.shield(first_task), 1)
+        assert target.get_value() == 80
+        assert bed.positions["legs"]["fault"].get_value() == 0
+    finally:
+        for event in finish.values():
+            event.set()
+        await hass.async_block_till_done()
+    assert bed.positions["legs"]["current"].get_value() == target.get_value() == 80
+
+
+async def test_hap_targets_are_coalesced_only_for_the_same_axis(hass, bed):
     calls = []
 
     async def handler(call):
         calls.append(call.data)
 
     hass.services.async_register("cover", "set_cover_position", handler)
-    bed._queue_target("head", 50)
-    bed._queue_target("legs", 30)
+
+    def write(axis, value):
+        iid = bed.iid_manager.get_iid(bed.positions[axis]["target"])
+        return {"aid": 1, "iid": iid, "value": value}
+
+    requests = [write("head", 50), write("legs", 30), write("head", 70)]
+    assert bed.driver.set_characteristics({"characteristics": requests}, ("127.0.0.1", 1)) is None
     await hass.async_block_till_done()
-    assert calls == [{"entity_id": "cover.test_legs", "position": 30}]
+    assert calls == [
+        {"entity_id": "cover.test_legs", "position": 30},
+        {"entity_id": "cover.test_head", "position": 70},
+    ]
 
 
 @pytest.mark.parametrize("action", ["flat", "zero_gravity", "toggle_light"])
@@ -183,7 +372,7 @@ async def test_unknown_feedback_uses_cache_without_read_error(hass, bed):
     hass.states.async_set("cover.test_head", "unknown", {"supported_features": 15})
     await hass.async_block_till_done()
     assert bed.positions["head"]["current"].get_value() == 25
-    assert bed.positions["head"]["fault"].value == 0
+    assert bed.positions["head"]["fault"].value == 1
     iid = bed.iid_manager.get_iid(bed.positions["head"]["current"])
     data = bed.driver.get_accessories()["accessories"][0]
     char = next(c for s in data["services"] for c in s["characteristics"] if c["iid"] == iid)
@@ -214,12 +403,120 @@ async def test_unknown_cover_can_receive_explicit_target(hass, bed):
     assert len(calls) == 1
 
 
+@pytest.mark.parametrize("bed", [None, 25], indirect=True)
+async def test_hap_reads_after_failed_write_with_unknown_feedback(hass, bed):
+    head = "cover.test_head"
+    last_measurement = hass.states.get(head).attributes["current_position"]
+    prior_command = {
+        "position_command_status": "reached",
+        "position_command_requested_at": "2026-09-09T12:00:00+00:00",
+    }
+    hass.states.async_set(head, "unknown", {"supported_features": 15, **prior_command})
+    await hass.async_block_till_done()
+    current_iid = bed.iid_manager.get_iid(bed.positions["head"]["current"])
+    target_iid = bed.iid_manager.get_iid(bed.positions["head"]["target"])
+    fault_iid = bed.iid_manager.get_iid(bed.positions["head"]["fault"])
+    keys = [f"1.{iid}" for iid in (current_iid, target_iid, fault_iid)]
+    calls = []
+
+    async def fail(call):
+        calls.append(call.data["position"])
+        raise TimeoutError("Simulated BLE timeout")
+
+    hass.services.async_register("cover", "set_cover_position", fail)
+    write = {"characteristics": [{"aid": 1, "iid": target_iid, "value": 80}]}
+    assert bed.driver.set_characteristics(write, ("127.0.0.1", 1)) is None
+    await hass.async_block_till_done()
+    assert calls == [80] and not bed._pending_targets
+
+    current, target, fault = bed.driver.get_characteristics(keys)["characteristics"]
+    for read in (current, target):
+        if last_measurement is None:
+            assert read["status"] == HAP_SERVER_STATUS.SERVICE_COMMUNICATION_FAILURE
+            assert "value" not in read
+        else:
+            assert read["status"] == HAP_SERVER_STATUS.SUCCESS
+            assert read["value"] == last_measurement
+    assert fault["value"] == 1
+    accessory = bed.driver.get_accessories()["accessories"][0]
+    target_metadata = next(
+        char
+        for service in accessory["services"]
+        for char in service["characteristics"]
+        if char["iid"] == target_iid
+    )
+    assert target_metadata["value"] == (last_measurement or 0) and "status" not in target_metadata
+
+    hass.states.async_set(head, "open", {"current_position": 61, **prior_command})
+    await hass.async_block_till_done()
+    assert [c["value"] for c in bed.driver.get_characteristics(keys)["characteristics"]] == [
+        61,
+        61,
+        1,
+    ]
+    hass.states.async_set(
+        head,
+        "open",
+        {
+            "current_position": 70,
+            **prior_command,
+            "position_command_requested_at": "2026-09-09T12:01:00+00:00",
+        },
+    )
+    await hass.async_block_till_done()
+    assert [c["value"] for c in bed.driver.get_characteristics(keys)["characteristics"]] == [
+        70,
+        70,
+        0,
+    ]
+
+
+@pytest.mark.parametrize("bed", [None], indirect=True)
+async def test_ha_can_supply_a_last_measurement_during_disconnect(hass, bed):
+    hass.states.async_set(
+        "cover.test_legs",
+        "unknown",
+        {
+            "last_measured_position": 41.5,
+            "last_measured_at": "2026-09-09T12:23:00Z",
+        },
+    )
+    await hass.async_block_till_done()
+    chars = bed.positions["legs"]
+    assert [chars[k].get_value() for k in ("current", "target", "fault")] == [42, 42, 1]
+
+
+async def test_external_command_fault_clears_only_after_confirmed_recovery(hass, bed):
+    head = bed.positions["head"]
+    for status, command, expected_fault in [
+        ("failed", "1", 1),
+        ("pending", "2", 1),
+        ("cancelled", "2", 1),
+        ("reached", "3", 0),
+    ]:
+        hass.states.async_set(
+            "cover.test_head",
+            "open",
+            {
+                "current_position": 60,
+                "position_command_target": 80,
+                "position_command_status": status,
+                "position_command_requested_at": command,
+            },
+        )
+        await hass.async_block_till_done()
+        assert head["fault"].get_value() == expected_fault
+        assert head["current"].get_value() == 60
+        assert head["target"].get_value() == (80 if status == "pending" else 60)
+
+
 async def test_missing_cover_feature_never_moves(hass, bed):
     hass.states.async_set(
         "cover.test_head", "open", {"current_position": 20, "supported_features": 11}
     )
     with patch.object(type(hass.services), "async_call", new_callable=AsyncMock) as call:
-        bed._set_target("head", 10)
+        with pytest.raises(ValueError, match="SET_POSITION"):
+            bed._set_target("head", 10)
         await hass.async_block_till_done()
         call.assert_not_awaited()
 
@@ -422,6 +719,15 @@ async def test_real_unavailability_and_recovery(hass, bed, source):
         result = bed.driver.get_characteristics([f"1.{iid}"])["characteristics"][0]
         assert result["status"] == HAP_SERVER_STATUS.SERVICE_COMMUNICATION_FAILURE
         assert "value" not in result
+    with patch.object(type(hass.services), "async_call", new_callable=AsyncMock) as call:
+        write = {"characteristics": [{"aid": 1, "iid": iid, "value": 55}]}
+        response = bed.driver.set_characteristics(write, ("127.0.0.1", 1))
+        assert (
+            response["characteristics"][0]["status"]
+            == HAP_SERVER_STATUS.SERVICE_COMMUNICATION_FAILURE
+        )
+        await hass.async_block_till_done()
+        call.assert_not_awaited()
     assert bed.positions["head"]["fault"].value == 1
     hass.states.async_set(
         "cover.test_head", "open", {"current_position": 80, "supported_features": 15}
@@ -443,21 +749,29 @@ async def test_bad_feedback_does_not_make_online_cover_unavailable(hass, bed, fe
     await hass.async_block_till_done()
     assert bed.positions["head"]["current"].get_value() == 25
     assert bed.positions["head"]["target"].get_value() == 25
-    assert bed.positions["head"]["fault"].value == 0
+    assert bed.positions["head"]["fault"].value == 1
 
 
 @pytest.mark.parametrize("motion,expected", [("opening", 1), ("closing", 0), ("open", 2)])
 async def test_feedback_updates_current_immediately_preserves_moving_target(
     hass, bed, motion, expected
 ):
-    bed.positions["head"]["target"].set_value(90)
-    hass.states.async_set(
-        "cover.test_head", motion, {"current_position": 45, "supported_features": 15}
-    )
+    observations = []
+
+    async def move(call):
+        hass.states.async_set(
+            "cover.test_head", motion, {"current_position": 45, "supported_features": 15}
+        )
+        await asyncio.sleep(0)
+        observations.append(
+            tuple(bed.positions["head"][key].get_value() for key in ("current", "motion", "target"))
+        )
+
+    hass.services.async_register("cover", "set_cover_position", move)
+    bed.positions["head"]["target"].client_update_value(90)
     await hass.async_block_till_done()
-    assert bed.positions["head"]["current"].value == 45
-    assert bed.positions["head"]["motion"].value == expected
-    assert bed.positions["head"]["target"].value == (45 if motion == "open" else 90)
+    assert observations == [(45, expected, 90)]
+    assert bed.positions["head"]["target"].get_value() == 45
 
 
 async def test_homekit_names_survive_runtime_restart(hass, config):

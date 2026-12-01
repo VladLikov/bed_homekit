@@ -10,7 +10,8 @@ from copy import deepcopy
 from functools import partial
 from typing import Any, cast
 
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.components.cover import CoverEntityFeature
+from homeassistant.core import HomeAssistant, State, callback
 from homeassistant.helpers.event import async_track_state_change_event
 from pyhap.accessory import Accessory
 from pyhap.const import CATEGORY_WINDOW_COVERING
@@ -46,11 +47,14 @@ class BedAccessory(Accessory):
         self.actions: dict[str, Any] = {}
         self._reset_handles: dict[str, asyncio.TimerHandle] = {}
         self._pending_targets: dict[str, float] = {}
+        self._last_measured: dict[str, int] = {}
+        self._position_faults: dict[str, str | None] = {}
+        self._last_confirmed_requests: dict[str, str] = {}
         self.set_info_service(
             manufacturer="VladLikov",
             model="HA Adjustable Bed composite",
             serial_number="bed-homekit-1",
-            firmware_revision="0.2.3",
+            firmware_revision="0.2.4",
         )
         names = {
             "head": "Спинка",
@@ -143,39 +147,56 @@ class BedAccessory(Accessory):
                             # retain its typed value, without a per-read status field.
                             # This is cached/default metadata, not a fresh measurement.
                             # The getter still raises on normal /characteristics reads.
-                            data["value"] = char.value
+                            if char.display_name == "TargetPosition":
+                                data["value"] = service.get_characteristic("CurrentPosition").value
+                            else:
+                                data["value"] = char.value
         return result
 
-    def _position(self, axis: str) -> int:
-        state = self.hass.states.get(self.config[f"{axis}_entity_id"])
-        if state is None or state.state in INVALID_STATES:
-            raise ValueError("Measured position is unavailable")
-        value = state.attributes.get("current_position")
+    @staticmethod
+    def _percentage(value: Any) -> int | None:
         if (
             isinstance(value, bool)
             or not isinstance(value, (float, int))
             or not math.isfinite(value)
+            or not 0 <= value <= 100
         ):
-            raise ValueError("Measured position is unavailable")
-        if not 0 <= value <= 100:
-            raise ValueError("Measured position is out of range")
-        # Native HA percentages: 0 lowered, 100 raised, without UI inversion.
+            return None
         return round(value)
 
-    def _read_position(self, axis: str) -> int:
-        state = self.hass.states.get(self.config[f"{axis}_entity_id"])
+    def _source(self, entity_id: str, *, require_position: bool = False) -> State:
+        state = self.hass.states.get(entity_id)
         if state is None or state.state == "unavailable":
-            raise ValueError("Source cover is unavailable")
-        try:
-            return self._position(axis)
-        except ValueError:
-            # Match standard HA cover export: unknown feedback is not offline.
-            # Cache is a display value, not a new physical measurement.
-            return self.positions[axis]["current"].value
+            raise ValueError(f"Source entity {entity_id} is unavailable")
+        if require_position and not (
+            int(state.attributes.get("supported_features", 0)) & CoverEntityFeature.SET_POSITION
+        ):
+            raise ValueError(f"Source cover {entity_id} does not support SET_POSITION")
+        return state
+
+    def _live_position(self, state: State | None) -> int | None:
+        if state is None or state.state in INVALID_STATES:
+            return None
+        return self._percentage(state.attributes.get("current_position"))
+
+    def _read_position(self, axis: str) -> int:
+        current = self._live_position(self._source(self.config[f"{axis}_entity_id"]))
+        if current is not None:
+            return current
+        if axis in self._last_measured:
+            return self._last_measured[axis]
+        raise ValueError("No measured position is available yet")
+
+    def _requested_position(self, axis: str, state: State | None) -> float | None:
+        if axis in self._pending_targets:
+            return self._pending_targets[axis]
+        if state is not None and state.attributes.get("position_command_status") == "pending":
+            return self._percentage(state.attributes.get("position_command_target"))
+        return None
 
     def _target(self, axis: str) -> float:
-        self._read_position(axis)
-        return cast(float, self._pending_targets.get(axis, self.positions[axis]["target"].value))
+        requested = self._requested_position(axis, self._source(self.config[f"{axis}_entity_id"]))
+        return self._read_position(axis) if requested is None else requested
 
     @hap_callback
     def _set_target(self, axis: str, value: Any) -> None:
@@ -186,14 +207,17 @@ class BedAccessory(Accessory):
             or not 0 <= value <= 100
         ):
             raise ValueError("Target must be between 0 and 100")
+        # A known offline source cannot accept a target. Unknown position alone
+        # is fine: the HA service can connect and acquire fresh feedback.
+        self._source(self.config[f"{axis}_entity_id"], require_position=True)
         self.hass.loop.call_soon_threadsafe(self._queue_target, axis, value)
 
     @callback
     def _queue_target(self, axis: str, value: float) -> None:
         if self._closed:
             return
-        # The physical controller permits one command at a time, including across axes.
-        self._invalidate_targets()
+        # HA owns physical serialization. Only a newer target for this axis supersedes it.
+        self._epochs[axis] += 1
         self._pending_targets[axis] = value
         epoch = self._epochs[axis]
         self._spawn(
@@ -211,6 +235,22 @@ class BedAccessory(Accessory):
         for axis in AXES:
             self._epochs[axis] += 1
         self._pending_targets.clear()
+        if not self._closed:
+            self.sync_positions()
+
+    def _start_bed_action(self, domain: str, service: str, entity_id: str) -> None:
+        self._invalidate_targets()
+        # A later position command may complete while this STOP or preset is waiting.
+        # Keep each section's local generation and HA request identity at dispatch.
+        affected: dict[str, tuple[int, str | None]] = {}
+        for axis in AXES:
+            state = self.hass.states.get(self.config[f"{axis}_entity_id"])
+            requested_at = state.attributes.get("position_command_requested_at") if state else None
+            affected[axis] = (
+                self._epochs[axis],
+                requested_at or self._last_confirmed_requests.get(axis),
+            )
+        self._spawn(self._call(domain, service, entity_id, {}, bed_action=affected))
 
     @hap_callback
     def _hold(self, axis: str, value: Any) -> None:
@@ -221,8 +261,7 @@ class BedAccessory(Accessory):
     def _queue_stop(self, axis: str) -> None:
         if self._closed:
             return
-        self._invalidate_targets()
-        self._spawn(self._call("cover", "stop_cover", self.config[f"{axis}_entity_id"], {}))
+        self._start_bed_action("cover", "stop_cover", self.config[f"{axis}_entity_id"])
 
     @hap_callback
     def _press(self, action: str, value: Any) -> None:
@@ -233,9 +272,11 @@ class BedAccessory(Accessory):
     def _queue_action(self, action: str) -> None:
         if self._closed:
             return
+        entity_id = self.config[f"{action}_entity_id"]
         if action in ("flat", "zero_gravity"):
-            self._invalidate_targets()
-        self._spawn(self._call("button", "press", self.config[f"{action}_entity_id"], {}))
+            self._start_bed_action("button", "press", entity_id)
+        else:
+            self._spawn(self._call("button", "press", entity_id, {}))
         old = self._reset_handles.pop(action, None)
         if old is not None:
             old.cancel()
@@ -247,6 +288,15 @@ class BedAccessory(Accessory):
         if handle is not None:
             handle.cancel()
         self.actions[action].set_value(False)
+
+    def _record_fault(self, axis: str, requested_at: str | None) -> None:
+        # HA reports all request timestamps in UTC ISO format. A delayed failure
+        # cannot lower the timestamp a later success has to surpass.
+        if requested_at and requested_at < self._last_confirmed_requests.get(axis, ""):
+            return
+        previous = self._position_faults.get(axis)
+        if previous is None or (requested_at is not None and requested_at > previous):
+            self._position_faults[axis] = requested_at
 
     def _spawn(self, coro: Any) -> None:
         task = self.hass.async_create_task(coro, "bed_homekit command", eager_start=False)
@@ -262,22 +312,37 @@ class BedAccessory(Accessory):
         *,
         axis: str | None = None,
         epoch: int | None = None,
+        bed_action: dict[str, tuple[int, str | None]] | None = None,
     ) -> None:
         if self._closed or (axis is not None and epoch != self._epochs[axis]):
             return
         try:
-            state = self.hass.states.get(entity_id)
-            if state is None or state.state == "unavailable":
-                raise ValueError(f"Source entity {entity_id} is unavailable")
-            if (
-                service == "set_cover_position"
-                and not int(state.attributes.get("supported_features", 0)) & 4
-            ):
-                raise ValueError(f"Source cover {entity_id} does not support SET_POSITION")
+            self._source(entity_id, require_position=(axis is not None))
             await self.hass.services.async_call(
                 domain, service, {"entity_id": entity_id, **data}, blocking=True
             )
+            if axis is not None and epoch == self._epochs[axis]:
+                state = self.hass.states.get(entity_id)
+                # Older drivers have no command result. A normal service return alone
+                # cannot clear a fault when feedback still shows the previous position.
+                if (
+                    state is not None
+                    and "position_command_status" not in state.attributes
+                    and self._live_position(state) == data["position"]
+                ):
+                    self._position_faults.pop(axis, None)
         except Exception:
+            if bed_action is not None:
+                for section, (generation, request_id) in bed_action.items():
+                    if generation == self._epochs[section] and self._last_confirmed_requests.get(
+                        section, ""
+                    ) <= (request_id or ""):
+                        self._record_fault(section, request_id)
+            if axis is not None and epoch == self._epochs[axis]:
+                state = self.hass.states.get(entity_id)
+                self._record_fault(
+                    axis, state.attributes.get("position_command_requested_at") if state else None
+                )
             _LOGGER.exception(
                 "Bed HomeKit command failed: %s.%s for %s", domain, service, entity_id
             )
@@ -290,20 +355,34 @@ class BedAccessory(Accessory):
     @callback
     def sync_positions(self, event: Any = None) -> None:
         for axis, chars in self.positions.items():
-            try:
-                current = self._position(axis)
-            except ValueError:
-                state = self.hass.states.get(self.config[f"{axis}_entity_id"])
-                chars["fault"].set_value(int(state is None or state.state == "unavailable"))
-                chars["motion"].set_value(
-                    {"opening": 1, "closing": 0}.get(state.state if state else "unknown", 2)
-                )
-                continue
-            chars["fault"].set_value(0)
-            chars["current"].set_value(current)
             state = self.hass.states.get(self.config[f"{axis}_entity_id"])
-            if state is not None and state.state not in ("opening", "closing"):
-                chars["target"].set_value(self._pending_targets.get(axis, current))
+            attrs = state.attributes if state is not None else {}
+            current = self._live_position(state)
+            measured = current
+            if measured is None and attrs.get("last_measured_at"):
+                measured = self._percentage(attrs.get("last_measured_position"))
+            if measured is not None:
+                self._last_measured[axis] = measured
+                chars["current"].set_value(measured)
+            status = attrs.get("position_command_status")
+            requested_at = attrs.get("position_command_requested_at")
+            action_at = attrs.get("bed_action_requested_at")
+            if status == "reached" and requested_at:
+                self._last_confirmed_requests[axis] = max(
+                    self._last_confirmed_requests.get(axis, ""), requested_at
+                )
+                if requested_at > (self._position_faults.get(axis) or ""):
+                    self._position_faults.pop(axis, None)
+            if attrs.get("bed_action_status") == "failed" and action_at:
+                self._record_fault(axis, action_at)
+            if status == "failed":
+                self._record_fault(axis, requested_at)
+            chars["fault"].set_value(int(current is None or axis in self._position_faults))
+            target = self._requested_position(axis, state)
+            if target is None:
+                target = self._last_measured.get(axis)
+            if target is not None:
+                chars["target"].set_value(target)
             motion = {"opening": 1, "closing": 0}.get(state.state if state else "unknown", 2)
             chars["motion"].set_value(motion)
 
